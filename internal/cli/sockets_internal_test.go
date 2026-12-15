@@ -300,6 +300,7 @@ var _ = Describe("Where skift is, socket or address", Label("unit"), func() {
 		Entry("serve --work", "serve", "--work"),
 		Entry("run", "run", "#1"),
 		Entry("restart", "restart", "#1"),
+		Entry("sweep", "sweep"),
 		Entry("explain", "explain", "#1"),
 		Entry("doctor", "doctor"),
 		Entry("mcp", "mcp"),
@@ -327,7 +328,7 @@ var _ = Describe("Where skift is, socket or address", Label("unit"), func() {
 			Expect(stdout.String() + stderr.String()).NotTo(ContainSubstring("hunter2"))
 		},
 		Entry("work", "work"), Entry("serve", "serve"), Entry("run", "run"), Entry("restart", "restart"),
-		Entry("explain", "explain"), Entry("doctor", "doctor"), Entry("mcp", "mcp"),
+		Entry("sweep", "sweep"), Entry("explain", "explain"), Entry("doctor", "doctor"), Entry("mcp", "mcp"),
 	)
 
 	It("says which skift a restart is on", func() {
@@ -338,6 +339,16 @@ var _ = Describe("Where skift is, socket or address", Label("unit"), func() {
 			"--socket", filepath.Join(GinkgoT().TempDir(), "absent.sock")})
 		Expect(root.Execute()).NotTo(Succeed(), "no service is listening")
 		Expect(stderr.String()).To(ContainSubstring("restarting on skift at " + envAddress))
+	})
+
+	It("says which skift a sweep is on", func() {
+		given("")
+		var stdout, stderr bytes.Buffer
+		root := NewRootCommand(&stdout, &stderr)
+		root.SetArgs([]string{"sweep", "--workspace-dir", GinkgoT().TempDir(),
+			"--socket", filepath.Join(GinkgoT().TempDir(), "absent.sock")})
+		Expect(root.Execute()).NotTo(Succeed(), "no service is listening")
+		Expect(stderr.String()).To(ContainSubstring("sweeping against skift at " + envAddress))
 	})
 
 	It("does not stop a bare serve, which never dials skift", func() {

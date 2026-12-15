@@ -117,7 +117,7 @@ An address is weaker isolation than a socket. Any process on this host that can 
 
 Earlier versions of mill ignored `$SKIFT_ADDRESS`, which skift's own CLI also reads. Mill now reads it, so check any shell or unit that sets it before you upgrade:
 
-- **You also name a socket**, with `skift-socket` in the file or `$SKIFT_SOCKET`. Commands that dial skift (`run`, `work`, `serve --work`, `restart`, `explain`, `doctor` and `mcp`) now refuse until you keep one, or pass `--skift-socket` or `--skift-address`. For `mcp` that means a session's mill tools do not start. A command that already passes `--skift-socket` is unaffected.
+- **You also name a socket**, with `skift-socket` in the file or `$SKIFT_SOCKET`. Commands that dial skift (`run`, `work`, `serve --work`, `restart`, `sweep`, `explain`, `doctor` and `mcp`) now refuse until you keep one, or pass `--skift-socket` or `--skift-address`. For `mcp` that means a session's mill tools do not start. A command that already passes `--skift-socket` is unaffected.
 - **You name no socket**, and mill was using the default `/run/skift/skift.sock`. Mill now uses the address. To stay on the socket, pass `--skift-socket /run/skift/skift.sock`.
 
 The log line `claiming from skift` names the one a worker uses, before its first claim.
