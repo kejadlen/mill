@@ -83,8 +83,8 @@ var ErrCouldNotOpen = errors.New("run: could not open")
 // it is returned unchanged. Both the original error and ErrCouldNotOpen still
 // match errors.Is on the result.
 func couldNotOpen(err error) error {
-	if err == nil {
-		return nil
+	if err == nil || errors.Is(err, errReleased) {
+		return err
 	}
 	return fmt.Errorf("%w: %w", ErrCouldNotOpen, err)
 }
@@ -332,6 +332,7 @@ type Gateway interface {
 // every other run learns it by being claimed again after the gate closed.
 type Answerer interface {
 	// Answer puts the ask to the person and reports whether they approved.
+	// ctx ending withdraws the question, and Answer returns its error.
 	Answer(ctx context.Context, ask Ask) (bool, error)
 }
 
@@ -481,6 +482,9 @@ type state struct {
 	// of its own, `mill-step-<ordinal>.slice`. It advances per attempt: a
 	// retry is a fresh slice, because the previous attempt's was reaped.
 	ordinal int
+	// completing is set before the patch that completes the node is sent.
+	// From then on only skift knows whether the node is done.
+	completing bool
 }
 
 // leaseID is the lease every write this run makes presents right now.
@@ -538,9 +542,15 @@ func (s *state) attemptsAt(detail *millv1.InspectResponse, step string, attempt 
 	return counted
 }
 
-// Execute drives one node from a claim to a result. It is docs/ledger.md
-// §Resume, and every stage below is a line of it.
+// Execute drives one node from a claim to a result, with nothing to ask it
+// to stop. `mill run` goes through [Single], which can be asked.
 func (r *Runner) Execute(ctx context.Context, nodeRef string) error {
+	return settled(r.executeNode(ctx, nodeRef, nil))
+}
+
+// executeNode claims one node and drives it. It is docs/ledger.md §Resume, and
+// every stage below is a line of it. draining is [Runner.ExecuteClaimed]'s.
+func (r *Runner) executeNode(ctx context.Context, nodeRef string, draining <-chan struct{}) error {
 	node, err := r.options.Skift.Node(ctx, nodeRef)
 	if err != nil {
 		return err
@@ -568,11 +578,28 @@ func (r *Runner) Execute(ctx context.Context, nodeRef string) error {
 		return err
 	}
 
-	claimed, err := r.options.Skift.Claim(ctx, nodeRef)
+	// A claim cut off by a kill may have landed all the same, with nobody
+	// left who knows its lease.
+	claiming, heard := outliving(ctx)
+	claimed, err := r.options.Skift.Claim(claiming, nodeRef)
+	heard()
 	if err != nil {
 		return err
 	}
-	return r.drive(ctx, claimed, nil)
+	// A stop that landed as the claim did: nothing has been written yet, so
+	// the node simply returns to the ready set.
+	select {
+	case <-draining:
+		releasing, cancel := stopping(ctx)
+		defer cancel()
+		if err := r.options.Skift.Release(releasing, claimed.Lease.GetId(),
+			skiftv1.ReleaseReason_RELEASE_REASON_PREEMPTED, "drain"); err != nil {
+			return err
+		}
+		return errReleased
+	default:
+	}
+	return r.drive(ctx, claimed, draining)
 }
 
 // ExecuteClaimed drives a node `ClaimNext` has already claimed, which is the
@@ -583,10 +610,18 @@ func (r *Runner) Execute(ctx context.Context, nodeRef string) error {
 //
 // draining is closed when the process has been asked to shut down. The run
 // then releases the lease `preempted`/`drain` at the next step boundary with
-// no attempt aborted, and stays resumable. Nil never fires, which is what
-// `mill run` passes.
+// no attempt aborted, and stays resumable. Nil never fires.
 func (r *Runner) ExecuteClaimed(ctx context.Context, claimed *skift.Claimed, draining <-chan struct{}) error {
-	return r.drive(ctx, claimed, draining)
+	return settled(r.drive(ctx, claimed, draining))
+}
+
+// settled is a drive's outcome for a caller that has no use for the
+// difference between a run that finished and one that gave its lease back.
+func settled(err error) error {
+	if errors.Is(err, errReleased) {
+		return nil
+	}
+	return err
 }
 
 // drive is the run loop proper: everything from a held lease to a result.
@@ -1070,7 +1105,7 @@ func (r *Runner) stop(ctx context.Context, s *state, err error) error {
 		s.beat.stop()
 		if beatErr := s.beat.err(); beatErr != nil {
 			switch {
-			case cutOff(err):
+			case cutOff(err) && !s.completing:
 				// A cut-off call surviving this far is the heartbeat's
 				// cancellation reaching a call outside a session — a store
 				// write between steps, opening the workspace — which returned
@@ -1079,7 +1114,9 @@ func (r *Runner) stop(ctx context.Context, s *state, err error) error {
 				// or a shutdown is written as one, never released as a crash.
 				// errReleased and an already-resolved ErrFenced are outcomes
 				// stopped() already computed, and neither is a cut-off call,
-				// so they pass through untouched.
+				// so they pass through untouched. Neither is a completion cut
+				// off: the node may be done, so the run is left `running`, as
+				// a crash leaves it, for the next claim to catch up.
 				err = r.stopped(ctx, s)
 			case err == nil && !errors.Is(beatErr, errCancelled) && !errors.Is(beatErr, errShutdown):
 				// The walk finished, and the heartbeat failed on its way
@@ -1089,19 +1126,29 @@ func (r *Runner) stop(ctx context.Context, s *state, err error) error {
 			}
 		}
 	}
+	// A kill before the heartbeat started has nothing to raise errShutdown,
+	// and is written as the same shutdown.
+	killed := s.beat == nil && ctx.Err() != nil && cutOff(err)
+	if killed && s.run != nil {
+		err = r.shutdownStep(ctx, s)
+	}
 	if s.workspace != nil && err != nil {
 		// A failed run keeps its workspace: the next attempt reattaches it,
 		// and a human looking at what went wrong needs the tree.
 		r.options.Log.Debug("workspace retained", "run", s.run.GetId())
 	}
 	if err == nil || errors.Is(err, ErrFenced) || errors.Is(err, errReleased) {
-		if errors.Is(err, errReleased) {
-			return nil
-		}
 		return err
 	}
 	if lease := s.leaseID(); lease != "" {
-		if releaseErr := r.options.Skift.Release(ctx, lease, skiftv1.ReleaseReason_RELEASE_REASON_CRASH, err.Error()); releaseErr != nil {
+		reason, detail := skiftv1.ReleaseReason_RELEASE_REASON_CRASH, err.Error()
+		if killed && s.run == nil {
+			reason, detail = skiftv1.ReleaseReason_RELEASE_REASON_PREEMPTED, "shutdown"
+		}
+		// A kill cancels ctx, and the lease has to go back all the same.
+		releasing, cancel := stopping(ctx)
+		defer cancel()
+		if releaseErr := r.options.Skift.Release(releasing, lease, reason, detail); releaseErr != nil {
 			r.options.Log.Warn("releasing the lease after a failure", "error", releaseErr)
 		}
 	}
