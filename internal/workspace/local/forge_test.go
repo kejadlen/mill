@@ -157,6 +157,42 @@ var _ = Describe("The local workspace's forge verbs", Label("unit"), func() {
 		Expect(log.String()).NotTo(ContainSubstring(theForgeKey), "nor a log the mill wrote")
 	})
 
+	It("pushes to the forge whatever the session's git configuration says", func(ctx context.Context) {
+		head := commit(ctx)
+		elsewhere := filepath.Join(GinkgoT().TempDir(), "elsewhere.git")
+		git(GinkgoT().TempDir(), "clone", "--quiet", "--bare", bare, elsewhere)
+		set, err := session.Exec(ctx, socket.ExecRequest{
+			Path: "git", Args: []string{"config", "url." + elsewhere + ".insteadOf", bare},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(set.Status).To(BeZero(), set.Stderr)
+
+		_, err = session.Push(ctx, workspace.PushRequest{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(git(bare, "for-each-ref", "--format=%(objectname)", "refs/heads/"+branch)).To(Equal(head))
+		Expect(git(elsewhere, "for-each-ref", "refs/heads/"+branch)).To(BeEmpty())
+	})
+
+	It("writes nothing on the host through a link in .git, and takes no ref for proof a commit is published", func(ctx context.Context) {
+		run := func(path string, args ...string) {
+			GinkgoHelper()
+			done, err := session.Exec(ctx, socket.ExecRequest{Path: path, Args: args})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(done.Status).To(BeZero(), done.Stderr)
+		}
+		victim := filepath.Join(GinkgoT().TempDir(), "victim")
+		Expect(os.WriteFile(victim, []byte("the host's"), 0o600)).To(Succeed())
+		run("ln", "-s", victim, ".git/COMMIT_EDITMSG")
+		commit(ctx)
+		Expect(os.ReadFile(victim)).To(Equal([]byte("the host's")))
+
+		run("rm", ".git/COMMIT_EDITMSG")
+		run("git", "commit", "--quiet", "--no-gpg-sign", "--allow-empty", "--message", "sneaked")
+		run("git", "update-ref", "refs/remotes/x/y", "HEAD")
+		_, err := session.Push(ctx, workspace.PushRequest{})
+		Expect(err).To(MatchError(ContainSubstring("refusing to push a commit the mill did not sign")))
+	})
+
 	It("opens the run branch's pull request, and returns the same one when asked again", func(ctx context.Context) {
 		commit(ctx)
 		_, err := session.Push(ctx, workspace.PushRequest{})

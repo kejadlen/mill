@@ -25,13 +25,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/steading-ai/mill/internal/forge"
 	"github.com/steading-ai/mill/internal/workspace"
@@ -111,15 +114,9 @@ var _ workspace.Sink = (*SinkVar)(nil)
 // (gitVerbs, forgeVerbs, runner) made the call.
 var verbIDs atomic.Int64
 
-// gitHardening are the -c options every host git invocation carries so the
-// session's checkout cannot turn a verb into code execution on the host. git
-// honors a repo's own config whatever GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM
-// say — those scope only the global and system files — and the session writes
-// the checkout, so core.fsmonitor and core.hooksPath there would name
-// programs git runs as the mill, and submodule traversal would read a nested
-// checkout's config the same way. A command-line -c outranks repo-local
-// config, so these win. The verbs run on the host (docs/sandbox.md §Verbs);
-// nothing the session wrote may steer git there.
+// gitHardening are the -c options every host git invocation carries. The
+// checkout's own config is out of reach already ([repository]); these keep git
+// from looking for hooks and out of submodules.
 var gitHardening = []string{
 	"-c", "core.fsmonitor=false",
 	"-c", "core.hooksPath=/dev/null",
@@ -128,25 +125,99 @@ var gitHardening = []string{
 	"-c", "push.recurseSubmodules=no",
 }
 
-// Run runs one git command against dir and returns its standard output.
+// Run runs one git command on the checkout at dir, in the mill's repository
+// over it ([repository]), and returns its standard output. Nothing git changes
+// reaches the checkout.
+func (h Host) Run(ctx context.Context, dir string, extra map[string]string, args ...string) (string, error) {
+	return h.read(ctx, dir, files, extra, args...)
+}
+
+// read is Run with as much of the checkout as need says.
+func (h Host) read(ctx context.Context, dir string, need use, extra map[string]string, args ...string) (string, error) {
+	r, err := h.open(ctx, dir, need)
+	if err != nil {
+		return "", err
+	}
+	defer r.close()
+	return r.run(ctx, extra, args...)
+}
+
+// Switch puts the checkout at dir on branch, made or moved to where it is.
+// That is `git checkout -B branch`, which changes no file and no entry of the
+// index, so it is done with refs alone and the work tree is not copied.
+func (h Host) Switch(ctx context.Context, dir, branch string) error {
+	r, err := h.open(ctx, dir, history)
+	if err != nil {
+		return err
+	}
+	defer r.close()
+	ref := "refs/heads/" + branch
+	if _, err := r.run(ctx, nil, "check-ref-format", ref); err != nil {
+		return err
+	}
+	if head, err := runTrim(ctx, r, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err == nil {
+		if _, err := r.run(ctx, nil, "update-ref", "-m", "branch: Reset to HEAD", ref, head); err != nil {
+			return err
+		}
+	}
+	from := strings.TrimSpace(string(r.taken["HEAD"]))
+	if name, symbolic := strings.CutPrefix(from, "ref: "); symbolic {
+		from = strings.TrimPrefix(name, "refs/heads/")
+	}
+	if _, err := r.run(ctx, nil, "symbolic-ref", "-m", "checkout: moving from "+from+" to "+branch, "HEAD", ref); err != nil {
+		return err
+	}
+	return r.giveBack(ctx)
+}
+
+// Clone clones origin into checkout, at ref when one is named, with auth for
+// the forge. It is the one git command that runs in what will be the session's
+// directory: no session has written anything yet, so what the clone says the
+// forge has is taken for good ([repository.trust]).
+func (h Host) Clone(ctx context.Context, auth forge.GitAuth, origin, ref, checkout string) error {
+	// No hard links: the files of a repository on this host would be the
+	// session's to write.
+	args := append(append([]string{}, auth.Args...), "clone", "--quiet", "--no-hardlinks")
+	if ref != "" {
+		args = append(args, "--branch", ref)
+	}
+	args = append(args, origin, checkout)
+	// The format refsIn reads, whatever git's default is.
+	env := map[string]string{"GIT_DEFAULT_REF_FORMAT": "files"}
+	if _, err := h.run(ctx, filepath.Dir(checkout), env, auth.Env, args...); err != nil {
+		return err
+	}
+	r, err := h.openRepository(ctx, checkout, history, true)
+	if err != nil {
+		return err
+	}
+	defer r.close()
+	return r.trust(ctx, origin)
+}
+
+// binary is the git to spawn.
+func (h Host) binary() string {
+	if h.Git == "" {
+		return "git"
+	}
+	return h.Git
+}
+
+// run spawns git in dir, with repo saying which repository it is in, and
+// records it as the verb's activity.
 //
 // The directory travels as `-C dir` in argv, so a record of the invocation
 // says where it ran, and as the process's working directory, so anything
 // relative resolves the same way. The environment is the workspace's and
 // not the mill's: no global or system configuration is read, no terminal
 // prompt can block, and extra goes over that. HOME is the directory above
-// dir — the run's own directory when dir is its checkout — so that what
-// git and ssh-keygen would read from a home is never inside the tree a
-// session writes to, and never the operator's.
+// dir, so that what git and ssh-keygen would read from a home is never inside
+// the tree a session writes to, and never the operator's.
 // A credential reaches git through extra and a credential helper, so it
 // appears in neither the remote URL nor argv (docs/architecture.md
 // §"Identity and credentials"); every value in extra is registered with the
 // redactor first, so a failure that quotes git's stderr cannot quote it.
-func (h Host) Run(ctx context.Context, dir string, extra map[string]string, args ...string) (out string, err error) {
-	binary := h.Git
-	if binary == "" {
-		binary = "git"
-	}
+func (h Host) run(ctx context.Context, dir string, repo, extra map[string]string, args ...string) (out string, err error) {
 	subcommand := gitVerb(args)
 	verb := "git." + subcommand
 	// verbID identifies this call among any others running concurrently
@@ -162,6 +233,54 @@ func (h Host) Run(ctx context.Context, dir string, extra map[string]string, args
 		h.Sink.Started(verb, verbID, nil)
 		defer func() { h.Sink.Ended(verb, verbID, err) }()
 	}
+	env := maps.Clone(repo)
+	for name, value := range extra {
+		env[name] = value
+		if h.Redactor != nil {
+			h.Redactor.Add(value)
+		}
+	}
+	// The hardening flags, then the verb's own args. Both are git's own
+	// options ahead of the subcommand, so their order does not matter to git;
+	// gitVerb named the subcommand off args above, before any of this.
+	stdout, stderr, err := h.spawn(ctx, dir, env, nil, append(append([]string{}, gitHardening...), args...))
+	if h.Sink != nil {
+		if len(stdout) > 0 {
+			h.Sink.Output(verb, verbID, "stdout", stdout)
+		}
+		if len(stderr) > 0 {
+			h.Sink.Output(verb, verbID, "stderr", stderr)
+		}
+	}
+	return string(stdout), h.failure(subcommand, stderr, err)
+}
+
+// quiet runs a git command that is the mill's own housekeeping and no verb's.
+func (h Host) quiet(ctx context.Context, dir string, env map[string]string, stdin io.Reader, args ...string) (string, error) {
+	stdout, stderr, err := h.spawn(ctx, dir, env, stdin, args)
+	return string(stdout), h.failure(args[0], stderr, err)
+}
+
+// failure names the command in a spawn's error, with what git said of it.
+func (h Host) failure(subcommand string, stderr []byte, err error) error {
+	var exit exitError
+	if errors.As(err, &exit) {
+		return fmt.Errorf("workspace: git %s exited %d: %s",
+			subcommand, int(exit), h.redacted(strings.TrimSpace(string(stderr))))
+	}
+	if err != nil {
+		return fmt.Errorf("workspace: git %s: %w", subcommand, err)
+	}
+	return nil
+}
+
+// exitError is the status of a git that failed.
+type exitError int
+
+func (e exitError) Error() string { return fmt.Sprintf("exited %d", int(e)) }
+
+// spawn runs git in dir and collects what it says.
+func (h Host) spawn(ctx context.Context, dir string, repo map[string]string, stdin io.Reader, args []string) (stdout, stderr []byte, err error) {
 	env := map[string]string{
 		"PATH":                os.Getenv("PATH"),
 		"HOME":                filepath.Dir(dir),
@@ -171,63 +290,50 @@ func (h Host) Run(ctx context.Context, dir string, extra map[string]string, args
 		"GIT_ASKPASS":         "true",
 		"LC_ALL":              "C",
 	}
-	for name, value := range extra {
-		env[name] = value
-		if h.Redactor != nil {
-			h.Redactor.Add(value)
-		}
-	}
-	// -C dir, then the hardening flags, then the verb's own args. All three
-	// are git's own options ahead of the subcommand, so their order does not
-	// matter to git; gitVerb named the subcommand off args above, before any
-	// of this.
-	gitArgs := make([]string, 0, 2+len(gitHardening)+len(args))
-	gitArgs = append(gitArgs, "-C", dir)
-	gitArgs = append(gitArgs, gitHardening...)
-	gitArgs = append(gitArgs, args...)
+	maps.Copy(env, repo)
 	process, err := h.Execer.Exec(ctx, workspace.Command{
-		Path: binary,
-		Args: gitArgs,
+		Path: h.binary(),
+		Args: append([]string{"-C", dir}, args...),
 		Dir:  dir,
 		Env:  env,
 	})
 	if err != nil {
-		err = fmt.Errorf("workspace: git %s: %w", subcommand, err)
-		return "", err
+		return nil, nil, err
 	}
-	_ = process.Stdin.Close()
-	var stderr []byte
-	var stderrErr error
-	done := make(chan struct{})
+	// The spawner leaves a process alone when ctx ends, and git can wait
+	// forever on what a session left in the checkout: a pipe where it opens
+	// a file. So the end of ctx kills it.
+	finished := make(chan struct{})
+	defer close(finished)
 	go func() {
-		defer close(done)
-		stderr, stderrErr = io.ReadAll(process.Stderr)
+		select {
+		case <-ctx.Done():
+			_ = process.Signal(syscall.SIGKILL)
+		case <-finished:
+		}
 	}()
-	stdout, stdoutErr := io.ReadAll(process.Stdout)
-	<-done
+	var pipes sync.WaitGroup
+	var stdinErr, stderrErr error
+	pipes.Go(func() {
+		if stdin != nil {
+			_, stdinErr = io.Copy(process.Stdin, stdin)
+		}
+		_ = process.Stdin.Close()
+	})
+	pipes.Go(func() { stderr, stderrErr = io.ReadAll(process.Stderr) })
+	stdout, err = io.ReadAll(process.Stdout)
+	pipes.Wait()
 	result := process.Wait()
-	if h.Sink != nil {
-		if len(stdout) > 0 {
-			h.Sink.Output(verb, verbID, "stdout", stdout)
-		}
-		if len(stderr) > 0 {
-			h.Sink.Output(verb, verbID, "stderr", stderr)
-		}
+	if ctx.Err() != nil {
+		return stdout, stderr, ctx.Err()
 	}
-	if stdoutErr != nil {
-		err = fmt.Errorf("workspace: git %s: %w", subcommand, stdoutErr)
-		return "", err
-	}
-	if stderrErr != nil {
-		err = fmt.Errorf("workspace: git %s: %w", subcommand, stderrErr)
-		return "", err
+	if err := errors.Join(err, stderrErr); err != nil {
+		return stdout, stderr, err
 	}
 	if result.Status != 0 {
-		err = fmt.Errorf("workspace: git %s exited %d: %s",
-			subcommand, result.Status, h.redacted(strings.TrimSpace(string(stderr))))
-		return string(stdout), err
+		return stdout, stderr, exitError(result.Status)
 	}
-	return string(stdout), nil
+	return stdout, stderr, stdinErr
 }
 
 func (h Host) redacted(s string) string {
@@ -239,7 +345,7 @@ func (h Host) redacted(s string) string {
 
 // BranchOf is the branch a checkout is on, empty when it is detached.
 func (h Host) BranchOf(ctx context.Context, dir string) (string, error) {
-	out, err := h.Run(ctx, dir, nil, "branch", "--show-current")
+	out, err := h.read(ctx, dir, history, nil, "branch", "--show-current")
 	if err != nil {
 		return "", err
 	}
@@ -357,36 +463,44 @@ func (v Verbs) CatchUp(ctx context.Context, request workspace.CatchUpRequest) (w
 		return workspace.CatchUpResult{}, errors.New("workspace: the checkout is on no branch to catch up")
 	}
 
-	auth, err := v.OriginAuth(ctx, v.Remote())
+	r, err := v.Host.open(ctx, checkout.Dir, changes)
 	if err != nil {
 		return workspace.CatchUpResult{}, err
+	}
+	defer r.close()
+	// What the run was cloned from, which need not be the forge's repository.
+	origin, err := r.origin(ctx)
+	if err != nil {
+		return workspace.CatchUpResult{}, err
+	}
+	if origin == "" {
+		origin = v.Remote()
 	}
 	fetchRef := request.Target
 	if fetchRef == "" {
 		fetchRef = "HEAD"
 	}
-	fetch := append(append([]string{}, auth.Args...), "fetch", "origin", fetchRef)
-	if _, err := v.Host.Run(ctx, checkout.Dir, auth.Env, fetch...); err != nil {
+	if err := v.fetch(ctx, r, origin, fetchRef); err != nil {
 		return workspace.CatchUpResult{}, err
 	}
-	target, err := runTrim(ctx, v.Host, checkout.Dir, "rev-parse", "FETCH_HEAD")
+	target, err := runTrim(ctx, r, "rev-parse", "FETCH_HEAD")
 	if err != nil {
 		return workspace.CatchUpResult{}, err
 	}
 
-	base, err := runTrim(ctx, v.Host, checkout.Dir, "merge-base", "HEAD", target)
+	base, err := runTrim(ctx, r, "merge-base", "HEAD", target)
 	if err != nil {
 		return workspace.CatchUpResult{}, err
 	}
 	if base == target {
-		return workspace.CatchUpResult{UpToDate: true}, nil
+		return workspace.CatchUpResult{UpToDate: true}, r.giveBack(ctx)
 	}
 
-	ours, err := changedFiles(ctx, v.Host, checkout.Dir, base, "HEAD")
+	ours, err := changedFiles(ctx, r, base, "HEAD")
 	if err != nil {
 		return workspace.CatchUpResult{}, err
 	}
-	theirs, err := changedFiles(ctx, v.Host, checkout.Dir, base, target)
+	theirs, err := changedFiles(ctx, r, base, target)
 	if err != nil {
 		return workspace.CatchUpResult{}, err
 	}
@@ -397,23 +511,26 @@ func (v Verbs) CatchUp(ctx context.Context, request workspace.CatchUpRequest) (w
 		// begin a merge it could not commit, and the checkout carries no
 		// identity of its own (the mill's is the signer's, per invocation).
 		stage := append(checkout.Signer.GitConfig(), "merge", "--no-commit", "--no-ff", target)
-		if _, err := v.Host.Run(ctx, checkout.Dir, nil, stage...); err != nil {
-			if !mergeInProgress(ctx, v.Host, checkout.Dir) {
+		if _, err := r.run(ctx, nil, stage...); err != nil {
+			if !mergeInProgress(ctx, r) {
 				return workspace.CatchUpResult{}, err
 			}
 		}
-		return workspace.CatchUpResult{Overlap: overlap}, nil
+		return workspace.CatchUpResult{Overlap: overlap}, r.giveBack(ctx)
 	}
 
 	merge := append(checkout.Signer.GitConfig(), "merge", "--no-ff", "--no-edit", target)
-	if _, err := v.Host.Run(ctx, checkout.Dir, nil, merge...); err != nil {
+	if _, err := r.run(ctx, nil, merge...); err != nil {
 		return workspace.CatchUpResult{}, err
 	}
-	if err := (forgeVerbs{v: v}).signed(ctx, checkout); err != nil {
+	if err := v.signed(ctx, r, checkout); err != nil {
+		return workspace.CatchUpResult{}, err
+	}
+	if err := r.giveBack(ctx); err != nil {
 		return workspace.CatchUpResult{}, err
 	}
 	sha, err := forge.Bind(v.Forge, forge.Step{}).Push(ctx, forge.PushRequest{
-		Git:    v.Runner(),
+		Git:    r,
 		Branch: checkout.Branch,
 	})
 	if err != nil {
@@ -422,10 +539,28 @@ func (v Verbs) CatchUp(ctx context.Context, request workspace.CatchUpRequest) (w
 	return workspace.CatchUpResult{Merged: true, SHA: sha}, nil
 }
 
+// fetch fetches from remote, whatever the checkout calls origin, and moves the
+// remote-tracking refs to match.
+func (v Verbs) fetch(ctx context.Context, r *repository, remote string, refs ...string) error {
+	if remote == "" {
+		return errors.New("workspace: neither the forge nor the run names a repository to fetch from")
+	}
+	auth, err := v.OriginAuth(ctx, remote)
+	if err != nil {
+		return err
+	}
+	args := append(append([]string{}, auth.Args...),
+		"-c", "remote.origin.url="+remote,
+		"-c", "remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*",
+		"fetch", "origin")
+	_, err = r.run(ctx, auth.Env, append(args, refs...)...)
+	return err
+}
+
 // runTrim runs a git command and trims the trailing newline git leaves on
 // output meant to be read back as a single token, like a SHA.
-func runTrim(ctx context.Context, host Host, dir string, args ...string) (string, error) {
-	out, err := host.Run(ctx, dir, nil, args...)
+func runTrim(ctx context.Context, r *repository, args ...string) (string, error) {
+	out, err := r.run(ctx, nil, args...)
 	if err != nil {
 		return "", err
 	}
@@ -433,8 +568,8 @@ func runTrim(ctx context.Context, host Host, dir string, args ...string) (string
 }
 
 // changedFiles is the files ref changed since base.
-func changedFiles(ctx context.Context, host Host, dir, base, ref string) ([]string, error) {
-	out, err := host.Run(ctx, dir, nil, "diff", "--name-only", base, ref)
+func changedFiles(ctx context.Context, r *repository, base, ref string) ([]string, error) {
+	out, err := r.run(ctx, nil, "diff", "--name-only", base, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -448,8 +583,8 @@ func changedFiles(ctx context.Context, host Host, dir, base, ref string) ([]stri
 // mergeInProgress is whether the checkout has a merge staged: `git merge
 // --no-commit` (or one left conflicted) sets MERGE_HEAD until a commit
 // finishes or aborts it.
-func mergeInProgress(ctx context.Context, host Host, dir string) bool {
-	_, err := host.Run(ctx, dir, nil, "rev-parse", "--verify", "-q", "MERGE_HEAD")
+func mergeInProgress(ctx context.Context, r *repository) bool {
+	_, err := r.run(ctx, nil, "rev-parse", "--verify", "-q", "MERGE_HEAD")
 	return err == nil
 }
 
@@ -515,7 +650,70 @@ func (r runner) Run(ctx context.Context, env map[string]string, args ...string) 
 	if err != nil {
 		return "", err
 	}
-	return r.v.Host.Run(ctx, checkout.Dir, env, args...)
+	return r.v.Host.read(ctx, checkout.Dir, needOf(args), env, args...)
+}
+
+// Hold is the runner over one copy of the checkout, made at the first call
+// and kept until release, for a group of calls that only read it: the commit
+// evidence makes about five. Every call sees the checkout as that copy was
+// taken, and no verb runs until release, which must be called.
+func (r runner) Hold() (forge.Git, func()) {
+	held := &heldRunner{v: r.v}
+	return held, held.release
+}
+
+// heldRunner is [runner.Hold]'s.
+type heldRunner struct {
+	v    Verbs
+	mu   sync.Mutex
+	r    *repository
+	need use
+}
+
+func (h *heldRunner) Run(ctx context.Context, env map[string]string, args ...string) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	need := needOf(args)
+	if h.r == nil || need > h.need {
+		h.closeLocked()
+		checkout, err := h.v.Checkout()
+		if err != nil {
+			return "", err
+		}
+		if h.r, err = h.v.Host.open(ctx, checkout.Dir, need); err != nil {
+			return "", err
+		}
+		h.need = need
+	}
+	return h.r.run(ctx, env, args...)
+}
+
+func (h *heldRunner) release() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.closeLocked()
+}
+
+func (h *heldRunner) closeLocked() {
+	if h.r != nil {
+		h.r.close()
+		h.r = nil
+	}
+}
+
+// historyOnly are the git commands that read refs and objects and never the
+// index or the work tree, so a call of one needs no copy of the files.
+var historyOnly = map[string]bool{
+	"cat-file": true, "merge-base": true, "rev-parse": true, "rev-list": true, "log": true,
+	"show": true, "for-each-ref": true, "symbolic-ref": true, "branch": true, "ls-tree": true,
+}
+
+// needOf is how much of the checkout a git command reads.
+func needOf(args []string) use {
+	if historyOnly[gitVerb(args)] && !slices.ContainsFunc(args, func(arg string) bool { return strings.HasPrefix(arg, ":") }) {
+		return history
+	}
+	return files
 }
 
 // gitVerbs implements workspace.Git against the checkout.
@@ -571,7 +769,7 @@ func (g gitVerbs) Log(ctx context.Context, request workspace.LogRequest) ([]work
 		limit = 20
 	}
 	args := append([]string{"log", "-n", strconv.Itoa(limit), logFormat}, pathspec(request.Paths)...)
-	out, err := g.v.Host.Run(ctx, checkout.Dir, nil, args...)
+	out, err := g.v.Host.read(ctx, checkout.Dir, history, nil, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -604,7 +802,12 @@ func (g gitVerbs) Commit(ctx context.Context, request workspace.CommitRequest) (
 	if request.Message == "" {
 		return workspace.CommitInfo{}, errors.New("workspace: a commit needs a message")
 	}
-	current, err := g.v.Host.BranchOf(ctx, checkout.Dir)
+	r, err := g.v.Host.open(ctx, checkout.Dir, changes)
+	if err != nil {
+		return workspace.CommitInfo{}, err
+	}
+	defer r.close()
+	current, err := runTrim(ctx, r, "branch", "--show-current")
 	if err != nil {
 		return workspace.CommitInfo{}, err
 	}
@@ -616,7 +819,7 @@ func (g gitVerbs) Commit(ctx context.Context, request workspace.CommitRequest) (
 	if len(request.Paths) == 0 {
 		add = []string{"add", "--all", "."}
 	}
-	if _, err := g.v.Host.Run(ctx, checkout.Dir, nil, add...); err != nil {
+	if _, err := r.run(ctx, nil, add...); err != nil {
 		return workspace.CommitInfo{}, err
 	}
 
@@ -628,14 +831,14 @@ func (g gitVerbs) Commit(ctx context.Context, request workspace.CommitRequest) (
 	// while a merge is staged (CatchUp leaves one, conflicted or not, for
 	// this commit to finish) — everything relevant is already staged by the
 	// `add` above, so the commit is left unrestricted instead.
-	if len(request.Paths) > 0 && !mergeInProgress(ctx, g.v.Host, checkout.Dir) {
+	if len(request.Paths) > 0 && !mergeInProgress(ctx, r) {
 		commit = append(commit, pathspec(request.Paths)...)
 	}
-	if _, err := g.v.Host.Run(ctx, checkout.Dir, nil, commit...); err != nil {
+	if _, err := r.run(ctx, nil, commit...); err != nil {
 		return workspace.CommitInfo{}, err
 	}
 
-	out, err := g.v.Host.Run(ctx, checkout.Dir, nil, "log", "-n", "1", logFormat)
+	out, err := r.run(ctx, nil, "log", "-n", "1", logFormat)
 	if err != nil {
 		return workspace.CommitInfo{}, err
 	}
@@ -643,7 +846,7 @@ func (g gitVerbs) Commit(ctx context.Context, request workspace.CommitRequest) (
 	if !ok {
 		return workspace.CommitInfo{}, fmt.Errorf("workspace: unreadable commit record %q", out)
 	}
-	return info, nil
+	return info, r.giveBack(ctx)
 }
 
 // pathspec renders paths as git's `-- <path>…`, or nothing.
@@ -678,11 +881,17 @@ func (f forgeVerbs) Push(ctx context.Context, request workspace.PushRequest) (wo
 	if err != nil {
 		return workspace.PushResult{}, err
 	}
-	if err := f.signed(ctx, checkout); err != nil {
+	r, err := f.v.Host.open(ctx, checkout.Dir, history)
+	if err != nil {
 		return workspace.PushResult{}, err
 	}
+	defer r.close()
+	if err := f.v.signed(ctx, r, checkout); err != nil {
+		return workspace.PushResult{}, err
+	}
+	// The repository that was checked, not the checkout as it is by now.
 	sha, err := client.Push(ctx, forge.PushRequest{
-		Git:    f.v.Runner(),
+		Git:    r,
 		Branch: checkout.Branch,
 		Force:  request.Force,
 	})
@@ -692,22 +901,52 @@ func (f forgeVerbs) Push(ctx context.Context, request workspace.PushRequest) (wo
 	return workspace.PushResult{Branch: checkout.Branch, SHA: sha, Remote: f.v.Remote()}, nil
 }
 
-// signed holds every commit the push would publish — reachable from HEAD
-// and from no remote-tracking ref — to a good signature under the mill's
-// allowed_signers. `%G?` is git's verdict per commit: `G` good, `N` none,
-// anything else a signature the key does not vouch for. A workspace with
-// no signer holds nothing.
-func (f forgeVerbs) signed(ctx context.Context, checkout Checkout) error {
+// signed holds every commit a push of the run's branch would publish to a good
+// signature under the mill's allowed_signers. A workspace with no signer holds
+// nothing.
+//
+// What is published already is what the repository's remote-tracking refs
+// reach, which the session cannot write. A session may have fetched since and
+// merged what it got, so before refusing the mill asks the forge itself.
+func (v Verbs) signed(ctx context.Context, r *repository, checkout Checkout) error {
 	if checkout.Signer == nil {
 		return nil
 	}
-	args := append(checkout.Signer.GitConfig(), "log", "--format=%H%x1f%G?", "HEAD", "--not", "--remotes")
-	out, err := f.v.Host.Run(ctx, checkout.Dir, nil, args...)
+	err := r.signed(ctx, checkout)
+	if !errors.Is(err, ErrUnsigned) {
+		return err
+	}
+	if fetchErr := v.fetch(ctx, r, v.Remote()); fetchErr != nil {
+		return fmt.Errorf("%w (and the forge could not be asked whether it has the commit: %w)", err, fetchErr)
+	}
+	return r.signed(ctx, checkout)
+}
+
+// signed is the check against the remote-tracking refs as they are. `%G?` is
+// git's verdict per commit: `G` good, `N` none, anything else a signature the
+// key does not vouch for.
+//
+// A commit to publish that the shallow file names hides its parents from the
+// walk, and they may be on the forge already, outside every branch the mill
+// fetches. Nothing vouches for them, so the push is refused. A history a
+// clone or fetch from the forge stopped at is published already, and is
+// never in the walk.
+func (r *repository) signed(ctx context.Context, checkout Checkout) error {
+	args := append(checkout.Signer.GitConfig(), "log", "--format=%H%x1f%G?", "refs/heads/"+checkout.Branch, "--not", "--remotes")
+	out, err := r.run(ctx, nil, args...)
 	if err != nil {
 		return err
 	}
+	shallow, err := readIn(r.git, "shallow")
+	if err != nil {
+		return err
+	}
+	cut := namedIn(shallow)
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		sha, verdict, found := strings.Cut(line, "\x1f")
+		if found && slices.Contains(cut, sha) {
+			return fmt.Errorf("%w: %s on %s has history the mill does not have", ErrUnsigned, sha, checkout.Branch)
+		}
 		if !found || verdict == "G" {
 			continue
 		}
@@ -737,7 +976,7 @@ func (f forgeVerbs) PR(ctx context.Context, request workspace.PRRequest) (forge.
 	if err != nil {
 		return forge.PullRequest{}, err
 	}
-	head, err := f.v.Host.Run(ctx, checkout.Dir, nil, "rev-parse", "HEAD")
+	head, err := f.v.Host.read(ctx, checkout.Dir, history, nil, "rev-parse", "HEAD")
 	if err != nil {
 		return forge.PullRequest{}, err
 	}
@@ -763,7 +1002,7 @@ func (f forgeVerbs) Checks(ctx context.Context, request workspace.ChecksRequest)
 	}
 	sha := strings.TrimSpace(request.SHA)
 	if sha == "" {
-		head, err := f.v.Host.Run(ctx, checkout.Dir, nil, "rev-parse", "HEAD")
+		head, err := f.v.Host.read(ctx, checkout.Dir, history, nil, "rev-parse", "HEAD")
 		if err != nil {
 			return workspace.ChecksResult{}, err
 		}
