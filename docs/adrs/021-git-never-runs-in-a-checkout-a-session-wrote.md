@@ -62,3 +62,7 @@ Chosen option: **a repository of the mill's own beside the checkout**. Each chec
 ## More Information
 
 Related: [ADR-012](012-workspace-exec-is-the-chokepoint.md), since host git still spawns through the workspace's execer, and [ADR-018](018-a-runs-sandbox-is-a-systemd-nspawn-machine.md), whose "no credential in the machine" this keeps true for git.
+
+## Addendum (2026-12-15)
+
+The threat model is still [ADR-018](018-a-runs-sandbox-is-a-systemd-nspawn-machine.md)'s: containment, not an adversary. This boundary keeps a session that goes wrong away from mill's credentials. It doesn't make mill safe for untrusted repositories, so don't run them.
