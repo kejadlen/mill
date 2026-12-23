@@ -108,6 +108,14 @@ var _ = Describe("A gate's auto predicate", Label("unit"), func() {
 		Expect(holds("verdict.findings < 1")).To(BeTrue())
 	})
 
+	It("refuses to compare text with a number, whichever side each is on", func() {
+		_, err := evaluate("'approve' != 0", env)
+		Expect(err).To(MatchError(ContainSubstring("is not a number")))
+
+		_, err = evaluate("0 != 'approve'", env)
+		Expect(err).To(MatchError(ContainSubstring("is not a number")))
+	})
+
 	Describe("verdict(<step>)", func() {
 		It("reads the named step's verdict, which a run with two reviewers needs", func() {
 			Expect(holds("verdict('review').decision == approve")).To(BeTrue())

@@ -483,6 +483,9 @@ func compareDefined(left any, op string, right any) (bool, error) {
 		}
 		return ordered(a, b, op)
 	}
+	if _, ok := right.(float64); ok {
+		return false, fmt.Errorf("gate predicate: %v is not a number", left)
+	}
 	a, b := fmt.Sprint(left), fmt.Sprint(right)
 	switch op {
 	case "==":
