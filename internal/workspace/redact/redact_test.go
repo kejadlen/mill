@@ -92,6 +92,13 @@ var _ = Describe("The redactor", Label("unit"), func() {
 			Expect(chunker.Write([]byte("token=chunk-secret-value"))).To(BeNil())
 			Expect(chunker.Close()).To(Equal([]byte("token=" + redact.Mask)))
 		})
+
+		It("holds a line back while a value that spans lines may have started on it", func() {
+			chunker := redact.NewChunker(redact.New("first-line\nsecond-line"))
+
+			Expect(chunker.Write([]byte("key=first-line\n"))).To(BeNil())
+			Expect(chunker.Write([]byte("second-line done\n"))).To(Equal([]byte("key=" + redact.Mask + " done\n")))
+		})
 	})
 
 	Describe("DeltaHoldback", func() {
