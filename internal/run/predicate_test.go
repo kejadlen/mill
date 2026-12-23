@@ -97,6 +97,12 @@ var _ = Describe("A gate's auto predicate", Label("unit"), func() {
 		Expect(holds("verdict.missing == approve")).To(BeFalse())
 	})
 
+	It("never closes on evidence the run has not produced, unless it would close whatever that said", func() {
+		Expect(holds("plan.decision != revise")).To(BeFalse())
+		Expect(holds("!(plan.decision == revise)")).To(BeFalse())
+		Expect(holds("plan.decision != revise || tier <= feature")).To(BeTrue())
+	})
+
 	It("compares numbers numerically", func() {
 		Expect(holds("verdict.blocking == 0")).To(BeTrue())
 		Expect(holds("verdict.findings < 1")).To(BeTrue())
